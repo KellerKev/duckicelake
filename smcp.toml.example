@@ -24,6 +24,15 @@ port = 8791
 jwt_algorithm = "RS256"
 jwt_private_key_path = "keys/smcp_jwt_private.pem"
 jwt_public_key_path  = "keys/smcp_jwt_public.pem"
+# SMCP 4.0: the server's own identity key (hex seed, made on first use, mode 600) and
+# keys per session. min_protocol = "4.0" refuses version 3; secret_key and kdf_salt
+# above are then not needed. Clients pin the public key the server logs at start.
+identity_key_path = "keys/smcp_identity.key"
+min_protocol = "4.0"
+# Optionally require clients to prove their own Ed25519 key:
+# require_client_key = true
+# [security.client_public_keys]
+# "some-client-id" = ["<its public key, 64 hex>"]
 # For the server to serve wss:// directly (instead of nginx), set:
 # tls_enabled = true
 # tls_cert_path = "certs/server.pem"

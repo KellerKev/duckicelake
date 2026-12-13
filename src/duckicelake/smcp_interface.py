@@ -15,6 +15,13 @@ RS256 keys, host/port) is an SMCP TOML loaded via `SMCPConfig.load` (the
 `security.*` block, incl. RS256, is file-only — env can't set it); the
 duckicelake side (gov url, broker, principal) comes from `DUCKICELAKE_*` env,
 mirroring `mcp_server.MCPConfig`.
+
+SMCP 4.0 (smcp >= 6b48813): with `security.identity_key_path` the server has its own
+Ed25519 key (made on first use) and every session its own keys; `min_protocol = "4.0"`
+turns version 3 off, and then no shared `secret_key`/`kdf_salt` is needed. A client pins
+the server's public key (logged at start) in `security.server_public_keys`. Client keys:
+`security.client_public_keys = {client_id = [keys]}`, `require_client_key = true`. The
+caller the governed tools act as is the client id the 4.0 handshake bound.
 """
 from __future__ import annotations
 
@@ -176,6 +183,14 @@ def main() -> None:
     host, port = cfg.server.host, cfg.server.port
     log.info("duckicelake SMCP interface on %s:%s (channel=smcp, agent-governed; "
              "%d tools)", host, port, len(server.node.capabilities))
+    identity = getattr(server, "identity", None)
+    if identity is not None:
+        import smcp_v4
+        log.info("SMCP 4.0%s, server key %s (clients pin it in security.server_public_keys)",
+                 " only" if getattr(server, "v4_only", False) else " + v3",
+                 smcp_v4.public_hex(identity))
+    else:
+        log.warning("SMCP v3 only: set security.identity_key_path for SMCP 4.0")
     asyncio.run(server.start(host=host, port=port))
 
 

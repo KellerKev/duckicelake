@@ -356,7 +356,10 @@ inherits the same airtight agent governance (forced file-layer masking, read-onl
 (front it with TLS for the `wss://` edge); the caller's verified `client_id` maps
 to the acting principal. Put the SMCP checkout on `PYTHONPATH`, point
 `DUCKICELAKE_SMCP_CONFIG` at an SMCP TOML (secrets + RS256 keys), and run
-`python -m duckicelake.smcp_interface`.
+`python -m duckicelake.smcp_interface`. With SMCP 4.0 (`security.identity_key_path`,
+`min_protocol = "4.0"`; see `smcp.toml.example`) the server proves its own key, every
+session has its own keys, and no secret is shared by all participants; clients pin
+the server key it logs at start.
 
 ```bash
 pixi run demo-lakesh      # lakesh: REST read vs the vended masked view
