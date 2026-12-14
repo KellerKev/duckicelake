@@ -576,10 +576,12 @@ class MaskedExportManager:
                 snapshot_id=snap_id, parent_snapshot_id=None,
                 sequence_number=1,
                 manifest_refs=[(f"s3://{s3.bucket}/{manifest_key}",
-                                len(manifest_bytes), "data")],
+                                len(manifest_bytes), "data",
+                                len(data_files), total_rows)],
                 data_file_count=len(data_files),
                 data_row_count=total_rows,
                 format_version=md["format-version"],
+                first_row_id=0 if md["format-version"] >= 3 else None,
             )
             mlist_key = f"{meta_prefix}snap-{snap_id}-{uuid.uuid4()}.avro"
             client.put_object(Bucket=s3.bucket, Key=mlist_key,
@@ -593,6 +595,12 @@ class MaskedExportManager:
                 added_rows_count=total_rows,
                 total_files=len(data_files), total_rows=total_rows,
             )
+            if md["format-version"] >= 3:
+                # Parts carry no first_row_id; they inherit ids 0..n-1
+                # from the data manifest (the snapshot's first-row-id).
+                snap["first-row-id"] = 0
+                snap["added-rows"] = total_rows
+                md["next-row-id"] = total_rows
             md["snapshots"] = [snap]
             md["current-snapshot-id"] = snap_id
             md["last-sequence-number"] = 1

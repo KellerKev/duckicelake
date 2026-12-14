@@ -183,26 +183,32 @@ def materialize_all(
 
     current_snap_id = snaps[-1].snapshot_id
 
+    # The format-version this table is served at: an `upgrade-format-version`
+    # (sidecar `duckicelake.format-version`) or else the default. A cached
+    # document at another version is not reused: its manifests were written
+    # for that version (v2 has no row lineage and position deletes where v3
+    # has deletion vectors), so relabelling it would be an inconsistent
+    # table. It is rebuilt instead.
+    want_fv = int(base_metadata.get("format-version", 2))
+    _fv_side = catalog.get_table_properties(ns, table).get("duckicelake.format-version")
+    if _fv_side:
+        try:
+            want_fv = int(_fv_side)
+        except ValueError:
+            pass
+
     # In-process hot cache: (ns, table) → (snap_id, metadata). Bypass the
     # S3 round-trips entirely when the snapshot hasn't advanced. Commit
     # handlers invalidate this; partition-spec sidecar changes bust it too.
     cached = catalog.cached_metadata(ns, table, current_snap_id)
-    if cached is not None and not catalog.get_iceberg_partition_spec(ns, table):
+    if (cached is not None and cached.get("format-version") == want_fv
+            and not catalog.get_iceberg_partition_spec(ns, table)):
         cached = dict(cached)
         sidecar_props_hit = catalog.get_table_properties(ns, table)
         cached["properties"] = dict(cached.get("properties", {}))
         cached["properties"].update(base_metadata.get("properties") or {})
         cached["properties"].update(sidecar_props_hit)
         cached["properties"]["ducklake.snapshot-id"] = str(current_snap_id)
-        # A format-version upgrade is a sidecar-prop write — it doesn't
-        # bump DuckLake's snapshot id, so the cache can hold a pre-upgrade
-        # `format-version`. Re-read from the sidecar on every serve.
-        requested_fv_hit = sidecar_props_hit.get("duckicelake.format-version")
-        if requested_fv_hit:
-            try:
-                cached["format-version"] = int(requested_fv_hit)
-            except ValueError:
-                pass
         refs = dict(cached.get("refs") or {})
         for ref_name, (snap, ref_type) in catalog.get_tags(ns, table).items():
             refs[ref_name] = {"type": ref_type, "snapshot-id": int(snap)}
@@ -232,6 +238,7 @@ def materialize_all(
     if (
         latest_existing
         and latest_existing.get("current-snapshot-id") == current_snap_id
+        and latest_existing.get("format-version") == want_fv
         and not has_sidecar_partition_spec
     ):
         # Cache hit on the *snapshot chain + manifests*. But properties and
@@ -243,12 +250,6 @@ def materialize_all(
         latest_existing["properties"].update(base_metadata.get("properties") or {})
         latest_existing["properties"].update(sidecar_props_s3hit)
         latest_existing["properties"]["ducklake.snapshot-id"] = str(current_snap_id)
-        requested_fv_s3hit = sidecar_props_s3hit.get("duckicelake.format-version")
-        if requested_fv_s3hit:
-            try:
-                latest_existing["format-version"] = int(requested_fv_s3hit)
-            except ValueError:
-                pass
         refs = dict(latest_existing.get("refs") or {})
         # Sidecar refs: tags + read-only branches. `main` stays whatever
         # the cached doc already has (it tracks DuckLake HEAD).
@@ -390,7 +391,11 @@ def materialize_all(
     snapshots_out: list[dict[str, Any]] = []
     snapshot_log: list[dict[str, Any]] = []
     parent_id: int | None = None
-    last_row_id = 0
+    # v3 row lineage. `next_row_id` is the table's `next-row-id`: every
+    # row id assigned so far is below it. DuckLake gives each data file a
+    # real `row_id_start`, written as the file's explicit `first_row_id`;
+    # a file without one inherits from its manifest's `first_row_id`.
+    next_row_id = 0
     total_files_so_far = 0
     total_rows_so_far = 0
 
@@ -413,13 +418,13 @@ def materialize_all(
     # Overridden by the `duckicelake.format-version` sidecar property set
     # via upgrade-format-version commits — same knob that drives
     # `metadata["format-version"]` in the TableMetadata doc.
-    _effective_fv = int(base_metadata.get("format-version", 2))
-    _fv_prop = catalog.get_table_properties(ns, table).get("duckicelake.format-version")
-    if _fv_prop:
-        try:
-            _effective_fv = int(_fv_prop)
-        except ValueError:
-            pass
+    _effective_fv = want_fv
+    # Object keys carry the format version (`-v2` / `-v3`): `_put_if_missing`
+    # never rewrites a key, so without it a v2 -> v3 rebuild would keep the
+    # v2 Avro files under v3 metadata. Untagged keys are the files written
+    # before manifest lists carried each manifest's own counts and v3 row
+    # lineage followed the adopted spec; they are not reused.
+    _kv = f"-v{_effective_fv}"
 
     for snap in snaps:
         snap_id = snap.snapshot_id
@@ -518,14 +523,25 @@ def materialize_all(
                 key_metadata=key_md,
             ))
 
-        # Track row-lineage high-water mark for v3 `last-row-id`.
+        # v3 row-id range of this snapshot: it starts at the table's
+        # `next-row-id`. The data manifest's `first_row_id` sits above every
+        # explicitly assigned id, so the files that inherit (null
+        # `row_id_start`) cannot collide with DuckLake's ids.
+        snap_first_row_id = next_row_id
+        manifest_first_row_id = next_row_id
+        inherited_rows = 0
         for df in data_files:
             if df.row_id_start is not None:
-                last_row_id = max(last_row_id, df.row_id_start + df.record_count)
+                manifest_first_row_id = max(
+                    manifest_first_row_id, df.row_id_start + df.record_count
+                )
+            else:
+                inherited_rows += df.record_count
+        next_row_id = manifest_first_row_id + inherited_rows
 
         # Write a data manifest only when there are data files. Similarly
         # for deletes. Both go into the same manifest list.
-        manifest_refs: list[tuple[str, int, str]] = []   # (uri, length, content)
+        manifest_refs: list[tuple] = []   # (uri, length, content, files, rows)
 
         if data_infos:
             data_manifest_bytes = write_data_manifest_bytes(
@@ -544,9 +560,10 @@ def materialize_all(
                 partition_fields_avro=partition_fields_avro or None,
                 format_version=_effective_fv,
             )
-            dkey = f"{metadata_prefix}{snap_id}-{short_uuid}-m0-data.avro"
+            dkey = f"{metadata_prefix}{snap_id}-{short_uuid}{_kv}-m0-data.avro"
             _async_put(dkey, data_manifest_bytes)
-            manifest_refs.append((f"s3://{bucket}/{dkey}", len(data_manifest_bytes), "data"))
+            manifest_refs.append((f"s3://{bucket}/{dkey}", len(data_manifest_bytes), "data",
+                                  len(data_infos), sum(i.record_count for i in data_infos)))
 
         # Build a data_file_id -> file_path map so we can fill in
         # position-delete target paths (Iceberg needs the full data-file URI,
@@ -582,7 +599,7 @@ def materialize_all(
                     for path, positions in sorted(positions_by_data_file.items())
                 ]
                 puffin_bytes, descriptors = write_puffin_file(dvs)
-                pkey = f"{metadata_prefix}{snap_id}-{short_uuid}-dv.puffin"
+                pkey = f"{metadata_prefix}{snap_id}-{short_uuid}{_kv}-dv.puffin"
                 _async_put(pkey, puffin_bytes)
                 puffin_uri = f"s3://{bucket}/{pkey}"
                 delete_infos = [
@@ -623,9 +640,10 @@ def materialize_all(
                 delete_files=delete_infos,
                 format_version=_effective_fv,
             )
-            dkey = f"{metadata_prefix}{snap_id}-{short_uuid}-m1-deletes.avro"
+            dkey = f"{metadata_prefix}{snap_id}-{short_uuid}{_kv}-m1-deletes.avro"
             _async_put(dkey, delete_manifest_bytes)
-            manifest_refs.append((f"s3://{bucket}/{dkey}", len(delete_manifest_bytes), "deletes"))
+            manifest_refs.append((f"s3://{bucket}/{dkey}", len(delete_manifest_bytes), "deletes",
+                                  len(delete_infos), sum(i.record_count for i in delete_infos)))
 
         if not manifest_refs:
             # A snapshot that touched only schema with no files still needs a
@@ -640,9 +658,12 @@ def materialize_all(
             data_file_count=sum(1 for r in manifest_refs if r[2] == "data"),
             data_row_count=sum(i.record_count for i in data_infos),
             format_version=_effective_fv,
-            first_row_id=last_row_id if _effective_fv >= 3 else None,
+            first_row_id=snap_first_row_id if _effective_fv >= 3 else None,
+            data_manifest_first_row_id=(
+                manifest_first_row_id if _effective_fv >= 3 else None
+            ),
         )
-        list_key = f"{metadata_prefix}snap-{snap_id}-{short_uuid}.avro"
+        list_key = f"{metadata_prefix}snap-{snap_id}-{short_uuid}{_kv}.avro"
         _async_put(list_key, list_bytes)
         list_uri = f"s3://{bucket}/{list_key}"
 
@@ -661,6 +682,10 @@ def materialize_all(
             schema_id=schema_version,
             timestamp_dt=snap.snapshot_time,
             operation=_operation_from_changes(changes_map.get(snap_id, "")),
+            first_row_id=snap_first_row_id if _effective_fv >= 3 else None,
+            added_rows=(
+                next_row_id - snap_first_row_id if _effective_fv >= 3 else None
+            ),
         ))
         snapshot_log.append({
             "snapshot-id": snap_id,
@@ -743,9 +768,12 @@ def materialize_all(
     for ref_name, (snap, ref_type) in sidecar_refs.items():
         refs[ref_name] = {"type": ref_type, "snapshot-id": int(snap)}
     metadata["refs"] = refs
+    # `last-row-id` / `row-lineage` were draft-v3 names; the adopted spec
+    # has `next-row-id` only. Drop them from any older base document.
+    metadata.pop("last-row-id", None)
+    metadata.pop("row-lineage", None)
     if metadata.get("format-version", 2) >= 3:
-        metadata["last-row-id"] = last_row_id
-        metadata["row-lineage"] = True
+        metadata["next-row-id"] = next_row_id
 
     # Surface the canonical DuckLake snapshot id as a table property, the same
     # way Delta UniForm surfaces `delta-version`. Lets operators correlate

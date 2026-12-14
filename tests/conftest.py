@@ -60,6 +60,11 @@ for _k, _v in {
     "DUCKICELAKE_S3_GATEWAY_ENABLED": "1",
     "DUCKICELAKE_S3_GATEWAY_SECRET": GATEWAY_SECRET,
     "DUCKICELAKE_S3_GATEWAY_URL": PROXY_URL,
+    # No background maintenance/compaction in the test proxies: their pass
+    # holds the maintenance advisory lock, so a test calling run_due itself
+    # mid-suite found the lock taken and got {} back.
+    "DUCKICELAKE_MAINTENANCE_HOURS": "0",
+    "DUCKICELAKE_COMPACTION_CHECK_SECONDS": "0",
 }.items():
     os.environ.setdefault(_k, _v)
 

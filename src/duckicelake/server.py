@@ -2797,6 +2797,13 @@ def _build_load_response(
         base_metadata=base_metadata,
         metadata_prefix=metadata_prefix,
     )
+    # The document's own file is the last entry of its metadata-log. The
+    # version-hint read above predates this materialisation (and races the
+    # eager one), so it can name an older vN — one a reader following
+    # `metadata-location` (e.g. DuckDB iceberg_scan) would see as stale.
+    _mlog = metadata.get("metadata-log") or []
+    if _mlog and _mlog[-1].get("metadata-file"):
+        metadata_location = _mlog[-1]["metadata-file"]
 
     # Time-travel: if the caller asked for a specific snapshot via
     # ?snapshot-id=N, pin current-snapshot-id to that (it must be one we

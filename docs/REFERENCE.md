@@ -88,9 +88,15 @@ Everything runs out of a single `pixi` environment — no Docker.
 - `LoadTable` returns inline TableMetadata + (optionally) vended STS
   creds via `X-Iceberg-Access-Delegation: vended-credentials`.
 - `LoadTable?snapshot-id=N` pins a historical snapshot for time-travel.
-- Format-version 2 by default; **v3 writes work end-to-end** through
-  the [`pyiceberg_v3`](../src/duckicelake/pyiceberg_v3.py) shim — see
-  the v3 section below.
+- Format-version 3 by default (`DUCKICELAKE_DEFAULT_FORMAT_VERSION=2`
+  for v2-only writers); `upgrade-format-version` to 3 pins a table. v3
+  writes from PyIceberg work through the
+  [`pyiceberg_v3`](../src/duckicelake/pyiceberg_v3.py) shim — see the v3
+  section below. Changing a table's version rebuilds its metadata and
+  manifests (files are written under `-v2` / `-v3` keys). At v2 a table's
+  deletes are DuckLake's position-delete Parquets, which lack Iceberg's
+  reserved field ids (DuckDB's iceberg extension refuses them); at v3 they
+  are deletion vectors, which every v3 reader takes.
 - Full Iceberg `commit-table` action set:
 
   | Action | Translation |
@@ -124,8 +130,10 @@ Everything runs out of a single `pixi` environment — no Docker.
   `lower_bounds` / `upper_bounds` with Iceberg-spec binary encoding
   (LE for ints/floats/timestamps, BE two's-complement for decimals,
   UTF-8 strings, 16-byte BE UUIDs).
-- Row lineage (v3): `first_row_id` per manifest entry, `last-row-id`
-  + `row-lineage: true` in TableMetadata.
+- Row lineage (v3, as adopted): DuckLake's row ids as each data file's
+  `first_row_id`; every data manifest has a `first_row_id`; each
+  snapshot has `first-row-id` + `added-rows`, chained; the table has
+  `next-row-id`.
 - `key_metadata` surfaced from `ducklake_data_file.encryption_key`
   (null on unencrypted catalogs).
 
@@ -1116,7 +1124,7 @@ carry secrets.
 | `DUCKICELAKE_MASKED_EXPORT_TTL_DAYS` | `7` | idle signatures stop being eagerly refreshed |
 | `DUCKICELAKE_MASKED_EXPORT_FILE_SIZE` | `256MB` | parquet part size for masked exports |
 | `DUCKICELAKE_DISABLE_NOTIFY` | *(unset)* | `1` → disable the eager materialisation listener |
-| `DUCKICELAKE_DEFAULT_FORMAT_VERSION` | `2` | flip to `3` once your writer ecosystem supports it |
+| `DUCKICELAKE_DEFAULT_FORMAT_VERSION` | `3` | `2` if your Iceberg-REST writers only write v2 manifests |
 | `DUCKICELAKE_CACHE_MAX` | `1024` | LRU cap for in-process metadata cache |
 | `DUCKICELAKE_LOG_FORMAT` | `json` | `json` for prod, `text` for dev |
 | `DUCKICELAKE_LOG_LEVEL` | `INFO` | |

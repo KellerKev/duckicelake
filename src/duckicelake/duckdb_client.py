@@ -221,7 +221,7 @@ def main() -> int:
     print(f"  snapshots in chain: {len(md['snapshots'])}")
     for s in md["snapshots"]:
         print(f"    snap {s['snapshot-id']:>3}  parent={s.get('parent-snapshot-id')}  op={s['summary']['operation']}  added_rows={s['summary']['added-records']}")
-    print(f"  last-row-id: {md.get('last-row-id')}  row-lineage: {md.get('row-lineage')}")
+    print(f"  next-row-id: {md.get('next-row-id')}")
     print(f"  refs: {md['refs']}")
 
     hr("Raw-Avro check: manifests encode stats + row_id correctly")

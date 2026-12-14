@@ -361,21 +361,35 @@ def write_manifest_list_bytes(
     snapshot_id: int,
     parent_snapshot_id: int | None,
     sequence_number: int,
-    manifest_refs: list[tuple[str, int, str]],     # (path, length, "data"/"deletes")
+    manifest_refs: list[tuple],     # (path, length, "data"/"deletes"[, files, rows])
     data_file_count: int,
     data_row_count: int,
     format_version: int = 2,
     first_row_id: int | None = None,
+    data_manifest_first_row_id: int | None = None,
 ) -> bytes:
     """Serialise an Iceberg manifest-list Avro.
 
     `format_version` controls both the Avro schema and the `format-version`
     metadata entry. When 3, emits the v3-only `first_row_id` column on each
-    entry (NULL for ours since DuckLake doesn't track row-lineage that way)
-    and the Avro-level `first-row-id` metadata key (at the snapshot level).
+    entry and the Avro-level `first-row-id` metadata key. `first_row_id` is
+    the snapshot's `first-row-id`; `data_manifest_first_row_id` is assigned
+    to every data manifest (v3 requires one; it defaults to the snapshot's)
+    and delete manifests always carry null.
     """
+    if data_manifest_first_row_id is None:
+        data_manifest_first_row_id = first_row_id or 0
     entries = []
-    for path, length, kind in manifest_refs:
+    for ref in manifest_refs:
+        path, length, kind = ref[:3]
+        # A manifest's own file and row counts. Readers check them: DuckDB
+        # refuses a manifest with more entries than its list says. The
+        # 3-tuple form (one file, all of `data_row_count`) is the old one.
+        if len(ref) >= 5:
+            n_files, n_rows = int(ref[3]), int(ref[4])
+        else:
+            n_files = 1
+            n_rows = data_row_count if kind == "data" else 0
         entry: dict[str, Any] = {
             "manifest_path": path,
             "manifest_length": length,
@@ -384,17 +398,22 @@ def write_manifest_list_bytes(
             "sequence_number": sequence_number,
             "min_sequence_number": sequence_number,
             "added_snapshot_id": snapshot_id,
-            "added_files_count": 1 if kind == "data" else 0,
+            # Every entry is written with status ADDED, so all its files
+            # and rows are "added" — for a delete manifest too (its rows are
+            # the deleted positions).
+            "added_files_count": n_files,
             "existing_files_count": 0,
-            "deleted_files_count": 1 if kind == "deletes" else 0,
-            "added_rows_count": data_row_count if kind == "data" else 0,
+            "deleted_files_count": 0,
+            "added_rows_count": n_rows,
             "existing_rows_count": 0,
-            "deleted_rows_count": 0 if kind == "data" else 0,
+            "deleted_rows_count": 0,
             "partitions": None,
             "key_metadata": None,
         }
         if format_version >= 3:
-            entry["first_row_id"] = None
+            entry["first_row_id"] = (
+                data_manifest_first_row_id if kind == "data" else None
+            )
         entries.append(entry)
 
     metadata = {
@@ -430,8 +449,13 @@ def build_snapshot(
     schema_id: int = 0,
     timestamp_dt: _dt.datetime | None = None,
     operation: str = "append",
+    first_row_id: int | None = None,
+    added_rows: int | None = None,
 ) -> dict[str, Any]:
     """Return a `snapshots[]` entry for TableMetadata.
+
+    `first_row_id` / `added_rows` are the v3 row-lineage fields (required
+    from v3 on); pass None for v1/v2 snapshots.
 
     Two constraints on `timestamp-ms`:
     - must be <= client's transaction start time (DuckDB's
@@ -464,4 +488,7 @@ def build_snapshot(
     }
     if parent_snapshot_id is not None:
         snap["parent-snapshot-id"] = parent_snapshot_id
+    if first_row_id is not None:
+        snap["first-row-id"] = first_row_id
+        snap["added-rows"] = added_rows or 0
     return snap

@@ -120,7 +120,8 @@ def test_run_compaction_compacts_only_what_needs_it(settings, lake):
         def get(self, catalog_id):
             return reg.get(catalog_id)
 
-    s = dataclasses.replace(settings, compaction_min_files=MIN_FILES)
+    s = dataclasses.replace(settings, compaction_min_files=MIN_FILES,
+                            compaction_check_seconds=900.0)
     out = maintenance.run_compaction(s, OneCatalog())
     assert out[cid]["tables"] == ["s.t"] and out[cid]["files_merged"] == MIN_FILES
     assert maintenance.run_compaction(s, OneCatalog()) == {}       # nothing due

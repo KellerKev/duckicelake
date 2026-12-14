@@ -18,15 +18,13 @@ from .catalog import ColumnInfo
 from .types import duckdb_type_to_iceberg
 
 
-# Default format-version for newly created tables. v2 stays the default
-# because most writer clients in the wild still only write v2 manifests.
-# The proxy now accepts `upgrade-format-version` to 3 — PyIceberg clients
-# that install `pyiceberg_v3` (our shim) or run a patched pyiceberg 0.12+
-# can transition and write v3 from that point forward. Ops can flip the
-# default to 3 via DUCKICELAKE_DEFAULT_FORMAT_VERSION when the writer
-# ecosystem catches up broadly.
+# Default format-version for newly created tables: v3 (deletion vectors,
+# row lineage). Iceberg Java fully implements v3 since 1.11. A deployment
+# whose Iceberg-REST writers only write v2 manifests can set
+# DUCKICELAKE_DEFAULT_FORMAT_VERSION=2; PyIceberg clients older than v3
+# write support can install `pyiceberg_v3` (our shim).
 import os as _os
-ICEBERG_FORMAT_VERSION = int(_os.environ.get("DUCKICELAKE_DEFAULT_FORMAT_VERSION", "2"))
+ICEBERG_FORMAT_VERSION = int(_os.environ.get("DUCKICELAKE_DEFAULT_FORMAT_VERSION", "3"))
 
 
 def columns_to_schema(columns: list[ColumnInfo], schema_id: int = 0) -> dict[str, Any]:
@@ -54,7 +52,7 @@ def build_table_metadata(
     now_ms = int(time.time() * 1000)
     last_column_id = max((f["id"] for f in schema["fields"]), default=0)
 
-    return {
+    md = {
         "format-version": ICEBERG_FORMAT_VERSION,
         "table-uuid": table_uuid,
         "location": location,
@@ -77,6 +75,9 @@ def build_table_metadata(
         "snapshot-log": [],
         "metadata-log": [],
     }
+    if ICEBERG_FORMAT_VERSION >= 3:
+        md["next-row-id"] = 0
+    return md
 
 
 def schema_to_columns_ddl(schema: dict[str, Any]) -> tuple[str, int]:
