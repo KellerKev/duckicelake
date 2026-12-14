@@ -2222,11 +2222,21 @@ class DuckLakeCatalog:
                       UNION SELECT end_snapshot                              FROM ducklake_partition_info  WHERE table_id = %s AND end_snapshot IS NOT NULL
                       UNION SELECT begin_snapshot                            FROM ducklake_sort_info       WHERE table_id = %s
                       UNION SELECT end_snapshot                              FROM ducklake_sort_info       WHERE table_id = %s AND end_snapshot IS NOT NULL
+                    ),
+                    -- An expired snapshot keeps its id in the file/column rows
+                    -- (begin_snapshot stays) but its ducklake_snapshot row is
+                    -- gone. Its change is still visible from the oldest
+                    -- surviving snapshot after it, so map it there: without
+                    -- this a table untouched for the retention window would
+                    -- list no snapshots and be served as empty.
+                    surviving AS (
+                      SELECT DISTINCT (SELECT min(s.snapshot_id) FROM ducklake_snapshot s
+                                       WHERE s.snapshot_id >= t.snap) AS snap
+                      FROM touched t WHERE t.snap IS NOT NULL
                     )
                     SELECT s.snapshot_id, s.snapshot_time, s.schema_version
                     FROM ducklake_snapshot s
-                    JOIN touched t ON t.snap = s.snapshot_id
-                    WHERE s.snapshot_id IS NOT NULL
+                    JOIN surviving t ON t.snap = s.snapshot_id
                     ORDER BY s.snapshot_id
                     """,
                     (resolved.table_id,) * 10,

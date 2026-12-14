@@ -63,3 +63,39 @@ def test_run_due_records_runs_and_respects_interval(settings, monkeypatch):
         assert maintenance.run_due(s, reg) == {} and ran == []     # not due again yet
     finally:
         reg.close_all()
+
+
+def test_table_untouched_since_expiry_is_still_served(settings):
+    """Expiry drops the ducklake_snapshot rows a table's files were written
+    in, but the files stay live. The table must still materialise with its
+    rows, not as an empty table, once its own snapshots have all expired."""
+    from duckicelake import materialize
+
+    cid = f"mt_{uuid.uuid4().hex[:6]}"
+    schema = f"dl_{cid}"
+    reg = CatalogRegistry(settings)
+    try:
+        ctx = reg.provision(cid, schema, f"{TEST_S3_ROOT}{cid}/")
+        ctx.catalog.create_namespace(["s"])
+        with ctx.catalog.cursor() as c:
+            c.execute(f'CREATE TABLE "{cid}"."s"."t" (id INTEGER)')
+            c.execute(f'INSERT INTO "{cid}"."s"."t" SELECT range FROM range(5)')
+            c.execute(f'INSERT INTO "{cid}"."s"."t" SELECT range FROM range(5, 8)')
+            # The latest snapshot (never expired) does not touch t.
+            c.execute(f'CREATE TABLE "{cid}"."s"."other" (id INTEGER)')
+            c.execute(f'INSERT INTO "{cid}"."s"."other" VALUES (1)')
+        res = ctx.catalog.maintain(retain_days=0, file_grace_hours=0, compact=False,
+                                   orphans=False)
+        assert res["snapshots_expired"] > 0
+
+        snaps = ctx.catalog.list_snapshots(["s"], "t")
+        assert snaps, "t's changes must map onto a surviving snapshot"
+        ctx.catalog.invalidate_metadata_cache(["s"], "t")
+        md = materialize.materialise_table(ctx.catalog, ["s"], "t")
+        cur = next(s for s in md["snapshots"] if s["snapshot-id"] == md["current-snapshot-id"])
+        assert cur["summary"]["total-records"] == "8"
+    finally:
+        reg.close_all()
+        with psycopg.connect(settings.pg_dsn, autocommit=True) as c:
+            c.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
+            c.execute("DELETE FROM public.duckicelake_catalog WHERE catalog_id = %s", [cid])
