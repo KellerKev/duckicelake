@@ -222,7 +222,7 @@ def test_spark_reads_v3_with_row_lineage(v3_table):
     jars = os.environ["DUCKICELAKE_TEST_SPARK_JARS"]
     image = os.environ.get("DUCKICELAKE_TEST_SPARK_IMAGE", "tabulario/spark-iceberg:latest")
     sql = (f"SELECT count(*), sum(x), count(DISTINCT _row_id), min(_row_id) IS NOT NULL "
-           f"FROM lake.`{ns}`.t")
+           f"FROM lake.{ns}.t")   # no backticks: the SQL goes inside bash -c "..."
     conf = {
         "spark.sql.catalog.lake": "org.apache.iceberg.spark.SparkCatalog",
         "spark.sql.catalog.lake.type": "rest",
@@ -268,6 +268,13 @@ def test_duckdb_iceberg_scan_reads_v3_with_deletion_vector(v3_table, settings):
 def test_load_table_location_is_the_returned_document(v3_table):
     _, body = v3_table
     assert body["metadata-location"] == body["metadata"]["metadata-log"][-1]["metadata-file"]
+
+
+def test_load_table_gives_java_clients_their_region(v3_table, settings):
+    """Iceberg Java's S3FileIO reads `client.region` (pyiceberg and DuckDB read
+    `s3.region`); without it Spark fails every read with "Unable to load region"."""
+    _, body = v3_table
+    assert body["config"]["client.region"] == body["config"]["s3.region"] == settings.s3.region
 
 
 def test_manifest_list_counts_match_the_manifests(v3_table, settings):

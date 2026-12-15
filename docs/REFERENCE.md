@@ -133,7 +133,12 @@ Everything runs out of a single `pixi` environment — no Docker.
 - Row lineage (v3, as adopted): DuckLake's row ids as each data file's
   `first_row_id`; every data manifest has a `first_row_id`; each
   snapshot has `first-row-id` + `added-rows`, chained; the table has
-  `next-row-id`.
+  `next-row-id`. Checked against Iceberg Java 1.12 (Spark reads the rows
+  and `_row_id`; opt-in test, `DUCKICELAKE_TEST_SPARK_JARS`), pyiceberg and
+  DuckDB's iceberg extension.
+- LoadTable config carries the region twice: `s3.region` (pyiceberg,
+  DuckDB) and `client.region` (Iceberg Java's S3FileIO, so Spark, Flink and
+  Trino need no `AWS_REGION`).
 - `key_metadata` surfaced from `ducklake_data_file.encryption_key`
   (null on unencrypted catalogs).
 

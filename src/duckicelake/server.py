@@ -2737,6 +2737,10 @@ def _base_s3_config() -> dict[str, str]:
     cfg = {
         "s3.endpoint": s3.endpoint,
         "s3.region": s3.region,
+        # Iceberg Java's S3FileIO (Spark, Flink, Trino) takes its region from
+        # `client.region`; without it the AWS SDK looks in the environment and
+        # fails the read ("Unable to load region").
+        "client.region": s3.region,
         "s3.path-style-access": "true" if s3.path_style else "false",
         # DuckDB-style keys (the iceberg extension reads these as-is).
         "s3.url-style": "path" if s3.path_style else "vhost",
