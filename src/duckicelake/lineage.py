@@ -990,7 +990,8 @@ def graph(catalog: "DuckLakeCatalog", dataset: str, *, depth: int = 3,
           direction: str = "both", limit: int = 2000) -> dict:
     """Dataset-level lineage around `dataset`, from events with both inputs
     and outputs (result sets, ingested jobs): upstream = what it was made
-    from, downstream = what was made from it. Plus who touched it last."""
+    from, downstream = what was made from it. Plus who touched it last
+    (`touched_by`; an ingest that only read the table shows as `read`)."""
     sc = catalog.sidecar_sql
     edges: dict[tuple[str, str, str], dict] = {}
     with catalog.pg_cursor() as cur:
@@ -1027,13 +1028,17 @@ def graph(catalog: "DuckLakeCatalog", dataset: str, *, depth: int = 3,
                                     nxt.add(new)
                 nodes |= nxt
                 frontier = nxt
+        # The kind as it concerns THIS table: an ingest (a job that read some
+        # tables and wrote others) only read a table among its inputs.
         cur.execute(
             f"""
-            SELECT kind, principal, job_name, max(event_time), count(*)
+            SELECT CASE WHEN kind = 'ingest' AND NOT (%s = ANY(outputs)) THEN 'read'
+                        ELSE kind END AS k,
+                   principal, job_name, max(event_time), count(*)
             FROM {sc}.duckicelake_lineage_event
             WHERE %s = ANY(inputs) OR %s = ANY(outputs)
-            GROUP BY kind, principal, job_name ORDER BY max(event_time) DESC LIMIT 50
-            """, (dataset, dataset))
+            GROUP BY k, principal, job_name ORDER BY max(event_time) DESC LIMIT 50
+            """, (dataset, dataset, dataset))
         touched = [{"kind": k, "principal": p, "job": j, "last": t.isoformat(), "count": c}
                    for k, p, j, t, c in cur.fetchall()]
         cur.execute(f"SELECT tag FROM {sc}.duckicelake_lineage_carried "

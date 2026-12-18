@@ -153,6 +153,11 @@ def test_ingest_builds_the_graph(client):
     assert {(e["from"], e["to"]) for e in up["edges"]} >= {(a, b), (b, c)}
     down = client.get("/v1/lake/lineage", params={"dataset": a, "direction": "downstream"}).json()
     assert c in down["nodes"]
+    # who touched them: the job that made clean from raw wrote clean and only read raw
+    assert {t["kind"] for t in down["touched_by"] if t["job"] == "clean"} == {"read"}
+    mid = client.get("/v1/lake/lineage", params={"dataset": b}).json()
+    assert {(t["job"], t["kind"]) for t in mid["touched_by"]} == {("clean", "ingest"),
+                                                                ("report", "read")}
     stored = _events(client, c, "ingest")[0]["event"]
     assert stored["run"]["facets"]["duckicelake_ingest"]["principal"]   # caller stamped
     # a dataset outside this catalog is kept under its full name
