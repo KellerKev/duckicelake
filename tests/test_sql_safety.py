@@ -257,6 +257,84 @@ def test_agent_namespace_vend_cannot_read_base_bytes(client, settings):
     assert "403" in str(e.value) or "AccessDenied" in str(e.value)
 
 
+def _gateway(v: dict, s3):
+    return boto3.client("s3", endpoint_url=v["endpoint"], region_name=s3.region,
+                        aws_access_key_id=v["access-key-id"],
+                        aws_secret_access_key=v["secret-access-key"],
+                        aws_session_token=v.get("session-token"),
+                        config=s3util.boto_config(s3))
+
+
+def _first_parquet(s3, prefix: str) -> str:
+    root = s3util.s3_client(s3)
+    keys = [o["Key"] for o in root.list_objects_v2(
+        Bucket=s3.bucket, Prefix=prefix).get("Contents", []) if o["Key"].endswith(".parquet")]
+    assert keys, f"seed wrote no parquet under {prefix}"
+    return keys[0]
+
+
+def _readable(gw, s3, key: str) -> bool:
+    try:
+        gw.get_object(Bucket=s3.bucket, Key=key)["Body"].read()
+        return True
+    except Exception as e:
+        assert "403" in str(e) or "AccessDenied" in str(e), e
+        return False
+
+
+def test_agent_vend_also_covers_further_namespaces_with_their_carve_outs(client, settings):
+    """?also= adds a namespace to an agent's namespace-wide read credential: its
+    plain tables become readable, a table masked for the session stays closed."""
+    home = _ns("ahome")
+    other = _seeded_masked_table(client, settings, "aoth")      # other.events: masked
+    _make_table(client, home, "plain")
+    client.post(f"/v1/lake/namespaces/{other}/tables",
+                json={"name": "logs", "schema": SCHEMA_JSON}).raise_for_status()
+    con = _root_duckdb(settings)
+    con.execute(f"INSERT INTO lake.\"{other}\".\"logs\" VALUES (1, 'x')")
+    con.close()
+    s3 = settings.s3
+    logs = _first_parquet(s3, s3.table_prefix(other, "logs"))
+    events = _first_parquet(s3, s3.table_prefix(other, "events"))
+    who = {"principal": "bob", "delegate": "1", "actor": "agent"}
+    url = f"/v1/lake/namespaces/{home}/ducklake-credentials"
+
+    alone = client.get(url, params=who)
+    assert alone.status_code == 200, alone.text
+    assert not _readable(_gateway(alone.json()["s3"], s3), s3, logs)
+
+    r = client.get(url, params={**who, "also": [other, home]})
+    assert r.status_code == 200, r.text
+    gw = _gateway(r.json()["s3"], s3)
+    assert _readable(gw, s3, logs)
+    assert not _readable(gw, s3, events)
+
+    assert client.get(url, params={**who, "also": "nope_" + uuid.uuid4().hex[:6]}
+                      ).status_code == 404
+    assert client.get(url, params={**who, "also": other, "table": "plain"}).status_code == 400
+    assert client.get(url, params={**who, "also": [f"n{i}" for i in range(17)]}
+                      ).status_code == 400
+
+
+def test_also_needs_the_token_scope_of_each_namespace(monkeypatch):
+    import duckicelake.server as srv
+    from duckicelake.auth import AuthConfig
+    cfg = AuthConfig(jwt_secret=b"test-secret-32-bytes-xxxxxxxxxxx",
+                     clients={"c": {"secret": "s", "scope": "*", "roles": "", "account": ""}},
+                     ttl_seconds=300, issuer="duckicelake")
+    monkeypatch.setattr(srv, "auth_cfg", cfg)
+    with pytest.raises(srv.HTTPException) as e:
+        srv._also_namespaces(["sales"], ["hr"], table=None, write=False, catalog=None,
+                             scope="sales:r")
+    assert e.value.status_code == 403
+    assert srv._also_namespaces(["sales"], ["sales", ""], table=None, write=False,
+                                catalog=None, scope="sales:r") == []
+    with pytest.raises(srv.HTTPException) as e:
+        srv._also_namespaces(["sales"], ["hr"], table=None, write=True, catalog=None,
+                             scope="*")
+    assert e.value.status_code == 400
+
+
 @pytest.fixture(scope="module")
 def executor():
     cfg = MCPConfig()

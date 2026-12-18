@@ -19,7 +19,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any
 
 import duckdb
-from fastapi import Depends, FastAPI, Form, Header, HTTPException, Request, Response
+from fastapi import Depends, FastAPI, Form, Header, HTTPException, Query, Request, Response
 from pydantic import BaseModel, Field
 from fastapi.responses import JSONResponse
 
@@ -251,6 +251,32 @@ def _stamped_file_layer(catalog_obj, ns: list[str], table: str | None) -> bool:
         log.exception("cannot read file-layer stamp for %s.%s — "
                       "assuming file-layer (fail closed)", ns[0], table)
         return True
+
+
+_MAX_ALSO = 16
+
+
+def _also_namespaces(ns: list[str], also: list[str] | None, *, table: str | None,
+                     write: bool, catalog, scope: str) -> list[str]:
+    """The checked `?also=` namespaces of a read vend: each exists and the token's
+    scope allows reading it (the middleware checked only the path's namespace).
+    Sorted, without duplicates or the vend's own namespace."""
+    extra = sorted({a for a in (also or []) if a and a != ns[0]})
+    if not extra:
+        return []
+    if table is not None or write:
+        raise HTTPException(status_code=400,
+                            detail="also is for namespace-wide read vends only")
+    if len(extra) > _MAX_ALSO:
+        raise HTTPException(status_code=400,
+                            detail=f"at most {_MAX_ALSO} further namespaces")
+    for x in extra:
+        if auth_cfg.enabled and not scope_allows(scope, x, "GET"):
+            raise HTTPException(status_code=403,
+                                detail=f"token scope does not allow reading namespace {x!r}")
+        if not catalog.namespace_exists([x]):
+            raise HTTPException(status_code=404, detail=f"Namespace does not exist: {[x]}")
+    return extra
 
 
 def _airtight_session(actor_tag: str, channel_tag: str) -> bool:
@@ -1351,6 +1377,7 @@ def ducklake_credentials(
     channel: str | None = None,
     delegate: bool = False,
     write: bool = False,
+    also: list[str] | None = Query(None),
     ctx: CatalogContext = Depends(resolve_catalog),
 ) -> dict[str, Any]:
     """Vend everything a DuckLake-direct DuckDB client needs, with the
@@ -1363,6 +1390,14 @@ def ducklake_credentials(
       * the caller's masking view (`masked_view`) when a policy applies,
       * `post_attach_sql` that re-routes *unqualified* queries to the
         masked view via DuckDB `SET search_path` (`transparent: true`).
+
+    `also` (repeatable, namespace-wide read vends only): further namespaces
+    the session reads, for a statement that reads tables of several. Where
+    the read is scoped per namespace (agents, airtight channels, catalogs
+    with file-layer masking) each one is added to the credential with the
+    same carve-outs as `namespace`: the base files of a table masked for
+    this session stay unreadable. Each must exist and the token's scope
+    must allow reading it. Masked views stay on `namespace`'s search path.
 
     GET + namespace-scoped path so read-only `ns:r` tokens (the LLM-agent
     shape) pass the bearer middleware. `principal` (and the session context
@@ -1392,6 +1427,8 @@ def ducklake_credentials(
     who = effective_identity(request, principal=principal, actor=actor,
                              channel=channel, delegate=delegate)
     claims, sub, delegated = who.claims, who.sub, who.delegated
+    extra = _also_namespaces(ns, also, table=table, write=write, catalog=catalog,
+                             scope=claims.get("scope", ""))
     actor_tag, channel_tag, token_roles = who.actor, who.channel, who.token_roles
     context_tags = [f"actor:{actor_tag}", f"channel:{channel_tag}"]
 
@@ -1400,7 +1437,7 @@ def ducklake_credentials(
     # resolve to different masked plans and must not share a cached response.
     _now = time.time()
     _ck = (ctx.catalog_id, sub, namespace, table or "", "w" if write else "r",
-           actor_tag, channel_tag, token_roles)
+           actor_tag, channel_tag, token_roles, tuple(extra))
     try:
         _stamp = governance_store.governance_stamp()
     except Exception:
@@ -1797,6 +1834,10 @@ def ducklake_credentials(
         read_prefixes = [f"{ctx.ref.data_prefix}{ns[0]}/"] + export_read_prefixes
         try:
             deny_prefixes = _file_layer_deny_prefixes(ctx, ns, roles)
+            for x in extra:          # ?also=: each with its own carve-outs
+                read_prefixes.append(f"{ctx.ref.data_prefix}{x}/")
+                deny_prefixes = (deny_prefixes or []) + (
+                    _file_layer_deny_prefixes(ctx, [x], roles) or []) or None
         except Exception:
             log.exception("file-layer deny-prefix scan failed for %s — "
                           "refusing namespace-wide vend (fail-closed)", ns[0])
@@ -1963,6 +2004,7 @@ def ducklake_credentials(
                 "reader_dsn": reader_dsn_ok,
                 "file_layer": out["file_layer"],
                 "sts_degraded": sts_degraded,
+                **({"also": extra} if extra else {}),
             },
         )
     except Exception:
@@ -2021,7 +2063,7 @@ def create_result_set(
         return ducklake_credentials(
             prefix=prefix, namespace=namespace, request=request, table=None,
             duration_seconds=3600, principal=principal, actor=actor,
-            channel=channel, delegate=delegate, write=False, ctx=ctx)
+            channel=channel, delegate=delegate, write=False, also=None, ctx=ctx)
 
     try:
         return cache.request(caller, ns[0], body.sql, vend=vend,
