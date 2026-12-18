@@ -59,6 +59,7 @@ pydantic            = ">=2.9,<3"
 psycopg             = ">=3.2,<4"
 psycopg-pool        = ">=3.2,<4"
 httpx               = ">=0.27,<1"
+idna                = ">=3.18"          # httpx2 (mcp 2) needs it; the conda solve pins idna
 pyarrow             = ">=18,<22"
 orjson              = ">=3.10,<4"
 minio-server        = "*"
@@ -85,4 +86,4 @@ pytest              = ">=8,<9"
 [pypi-dependencies]
 duckicelake = { path = ".", editable = true }
 pyiceberg = { version = ">=0.10,<1", extras = ["pyarrow"] }
-mcp = ">=1.2"
+mcp = ">=2.3,<3"

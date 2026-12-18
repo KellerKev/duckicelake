@@ -410,12 +410,12 @@ async def _unauthorized(send) -> None:
 
 
 def build_server(config: MCPConfig | None = None):
-    """Construct the FastMCP server with the governed tools registered."""
-    from mcp.server.fastmcp import FastMCP
+    """Construct the MCP server with the governed tools registered."""
+    from mcp.server.mcpserver import MCPServer
 
     cfg = config or MCPConfig()
     ex = GovernedExecutor(cfg)
-    mcp = FastMCP("duckicelake", host=cfg.host, port=cfg.port)
+    mcp = MCPServer("duckicelake")
 
     @mcp.tool()
     def list_namespaces(catalog: str) -> list[str]:
@@ -473,7 +473,8 @@ def build_app(config: MCPConfig | None = None):
     from .config import apply_file_config
     apply_file_config()   # inject [oauth]/etc. from duckicelake.toml/.env into env
     cfg = config or MCPConfig()
-    app = build_server(cfg).streamable_http_app()
+    # host decides the DNS-rebinding protection (on for a loopback bind)
+    app = build_server(cfg).streamable_http_app(host=cfg.host)
     app.add_middleware(_AuthMiddleware)
     return cfg, app
 
